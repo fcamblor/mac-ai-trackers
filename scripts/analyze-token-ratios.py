@@ -28,6 +28,17 @@ METRIC_PAIRS = {
     "codex": ("Session (5h)", "Weekly (7d)"),
 }
 
+# The tracker split the Claude vendor into per-client vendors (TUI, desktop app)
+# that report the same account quotas; fold them back so each account yields one series.
+VENDOR_ALIASES = {
+    "claude-tui": "claude",
+    "claude-desktop": "claude",
+}
+
+
+def canonical_vendor(vendor):
+    return VENDOR_ALIASES.get(vendor, vendor)
+
 
 def parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
@@ -35,7 +46,9 @@ def parse_ts(ts: str) -> datetime:
 
 def load_series(root: Path):
     """Returns {(vendor, account, metric_name): [(ts_str, pct), ...]} sorted by ts."""
-    series: dict[tuple[str, str, str], list[tuple[str, float]]] = defaultdict(list)
+    # Keyed by timestamp so aliased vendors reporting the same tick collapse into one sample.
+    series: dict[tuple[str, str, str], dict[str, float]] = defaultdict(dict)
+    skipped_labels: set[tuple[str, str]] = set()
     for path in sorted(root.rglob("*.jsonl")):
         with path.open() as fp:
             for line in fp:
@@ -50,16 +63,21 @@ def load_series(root: Path):
                 if ts is None:
                     continue
                 for acc in entry.get("accounts", []):
-                    vendor = acc.get("vendor")
+                    vendor = canonical_vendor(acc.get("vendor"))
                     account = acc.get("account")
+                    # Older desktop snapshots used profile labels instead of emails; they
+                    # cannot be reliably mapped back to an account, so they are left out.
+                    if vendor == "claude" and account and "@" not in account:
+                        skipped_labels.add((acc.get("vendor"), account))
+                        continue
                     for m in acc.get("metrics", []):
                         pct = m.get("usagePercent")
                         if pct is None:
                             continue
-                        series[(vendor, account, m["name"])].append((ts, float(pct)))
-    for key in series:
-        series[key].sort(key=lambda p: p[0])
-    return series
+                        series[(vendor, account, m["name"])].setdefault(ts, float(pct))
+    for vendor, label in sorted(skipped_labels):
+        print(f"Skipped non-email account label {vendor}:{label}", file=sys.stderr)
+    return {key: sorted(points.items()) for key, points in series.items()}
 
 
 def pair_series(s5: list[tuple[str, float]], s7: list[tuple[str, float]]):
