@@ -1,0 +1,3 @@
+[scripts.run.app]
+command = "cd AIUsagesTrackers && swift run AIUsagesTrackers"
+default = true
