@@ -32,6 +32,8 @@ public actor ClaudeDesktopConnector: UsageConnector {
     /// Caches the resolved account email per account UUID so the profile
     /// endpoint is hit at most once per account per process, not every poll.
     private var emailCacheByUuid: [String: AccountEmail] = [:]
+    /// Detects the enabled → disabled transition so the key reset runs once.
+    private var wasEnabled = false
 
     /// See `ClaudeTUICredentialLocator.expirySkewSeconds`.
     private static let expirySkewSeconds: TimeInterval = 60
@@ -71,15 +73,25 @@ public actor ClaudeDesktopConnector: UsageConnector {
 
     public func fetchUsages() async throws -> [VendorUsageEntry] {
         guard isEnabled() else {
+            if wasEnabled {
+                // Turning the source off is a user action: forget the key and any
+                // pause so turning it back on starts from a fresh Keychain read.
+                wasEnabled = false
+                await (credentialLocator as? any SafeStorageKeyResetting)?.resetKeyState()
+            }
             logger.log(.debug, "Claude Desktop source disabled — skipping fetch")
             return []
         }
+        wasEnabled = true
 
         let credentials: [ClaudeDesktopCredential]
         do {
             credentials = try await credentialLocator.locate()
         } catch ClaudeDesktopAuthError.noProfiles {
             logger.log(.info, "No Claude Desktop profiles found — nothing to fetch")
+            return []
+        } catch let ClaudeDesktopAuthError.keyReadPaused(cause) {
+            logger.log(.info, "Safe Storage read paused after '\(cause)' — waiting for the user to retry from settings")
             return []
         } catch {
             logger.log(.error, "Credential resolution failed: \(error)")

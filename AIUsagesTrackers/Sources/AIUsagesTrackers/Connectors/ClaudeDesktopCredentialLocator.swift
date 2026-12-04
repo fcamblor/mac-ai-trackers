@@ -34,9 +34,13 @@ public enum ClaudeDesktopAuthError: Error, CustomStringConvertible, Equatable {
     case noProfiles
     case noUsableCredential
     case safeStorage(SafeStorageError)
+    /// A previous dialog was unanswered or denied; no read until the user retries.
+    case keyReadPaused(SafeStorageError)
 
     public var description: String {
         switch self {
+        case let .keyReadPaused(cause):
+            "Safe Storage read paused until the user retries (last failure: \(cause))"
         case .noProfiles:
             "No Claude Desktop profile directory found"
         case .noUsableCredential:
@@ -54,7 +58,7 @@ public enum ClaudeDesktopAuthError: Error, CustomStringConvertible, Equatable {
 /// (`SafeStorageKeyReading.readKey`) is gated upstream behind the user's
 /// explicit Claude Desktop opt-in, satisfying the bootstrap/no-prompt rule
 /// (`.claude/rules/swift-quality.md` §9).
-public actor ClaudeDesktopCredentialLocator: CredentialLocator {
+public actor ClaudeDesktopCredentialLocator: CredentialLocator, SafeStorageKeyResetting {
     public typealias Credentials = [ClaudeDesktopCredential]
 
     public static let safeStorageService = "Claude Safe Storage"
@@ -67,17 +71,71 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator {
     private let keyReader: SafeStorageKeyReading
     private let decryptor: AppleSafeStorageDecryptor
     private let logger: FileLogger
+    private let clock: @Sendable () -> Date
+    private let onStatusChange: @Sendable (SafeStorageKeyStatus) -> Void
 
     public init(
         profileStore: ClaudeDesktopProfileStore = ClaudeDesktopProfileStore(),
         keyReader: SafeStorageKeyReading = SecuritySafeStorageKeyReader(),
         decryptor: AppleSafeStorageDecryptor = AppleSafeStorageDecryptor(),
-        logger: FileLogger = Loggers.claudeDesktop
+        logger: FileLogger = Loggers.claudeDesktop,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        onStatusChange: @escaping @Sendable (SafeStorageKeyStatus) -> Void = { _ in }
     ) {
         self.profileStore = profileStore
         self.keyReader = keyReader
         self.decryptor = decryptor
         self.logger = logger
+        self.clock = clock
+        self.onStatusChange = onStatusChange
+    }
+
+    /// Kept for the app's lifetime: each Keychain read of this item may raise an
+    /// authorisation dialog, so reading it once per poll would re-prompt users
+    /// who answered "Allow" rather than "Always Allow".
+    private var cachedKeyPassword: Data?
+    /// Shared by concurrent `locate()` calls (poll + manual refresh) so actor
+    /// reentrancy during the slow interactive read cannot stack two dialogs.
+    private var inFlightKeyRead: Task<Data, Error>?
+    /// Set after an unanswered or denied dialog; blocks automatic re-reads until
+    /// `resetKeyState()` (settings retry button or source toggle).
+    private var pausedBy: SafeStorageError?
+
+    private func publish(_ status: SafeStorageKeyStatus) {
+        onStatusChange(status)
+    }
+
+    private func safeStorageKey() async throws -> Data {
+        if let cachedKeyPassword { return cachedKeyPassword }
+        if let inFlightKeyRead { return try await inFlightKeyRead.value }
+        if let pausedBy { throw ClaudeDesktopAuthError.keyReadPaused(pausedBy) }
+        let reader = keyReader
+        let read = Task { try await reader.readKey(service: Self.safeStorageService) }
+        inFlightKeyRead = read
+        defer { inFlightKeyRead = nil }
+        publish(.waitingForApproval(since: clock()))
+        do {
+            let key = try await read.value
+            cachedKeyPassword = key
+            publish(.ready(since: clock()))
+            return key
+        } catch let error as SafeStorageError {
+            let status = SafeStorageKeyStatus.afterReadFailure(error, at: clock())
+            if case .paused = status {
+                pausedBy = error
+                logger.log(.warning, "Safe Storage read paused until the user retries: \(error)")
+            }
+            publish(status)
+            throw error
+        }
+    }
+
+    /// Forgets the cached key and lifts a pause, so the next `locate()` reads the
+    /// Keychain again. Only called from user actions, never from the poll itself.
+    public func resetKeyState() {
+        cachedKeyPassword = nil
+        pausedBy = nil
+        publish(.notRead)
     }
 
     public func locate() async throws -> [ClaudeDesktopCredential] {
@@ -86,32 +144,54 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator {
             throw ClaudeDesktopAuthError.noProfiles
         }
 
-        // Read the Safe Storage key once and reuse it for every profile — the
-        // decryption key is shared across all profiles of the same app install.
         let keyPassword: Data
         do {
-            keyPassword = try await keyReader.readKey(service: Self.safeStorageService)
+            keyPassword = try await safeStorageKey()
         } catch let error as SafeStorageError {
             throw ClaudeDesktopAuthError.safeStorage(error)
         }
 
         var credentials: [ClaudeDesktopCredential] = []
+        var decryptionFailureCount = 0
         for profile in profiles {
             guard let encrypted = profile.encryptedTokenCache else {
                 logger.log(.info, "Profile '\(profile.name)' has no token cache — skipping")
                 continue
             }
+            // One broken profile must not sink the others.
+            let plaintext: Data
             do {
-                let plaintext = try decryptor.decrypt(base64Value: encrypted, keyPassword: keyPassword)
+                plaintext = try decryptor.decrypt(base64Value: encrypted, keyPassword: keyPassword)
+            } catch {
+                decryptionFailureCount += 1
+                logger.log(.error, "Failed to decrypt token cache for profile '\(profile.name)': \(error)")
+                continue
+            }
+            do {
                 credentials.append(contentsOf: try Self.parseCredentials(
                     plaintext: plaintext,
                     profileName: profile.name,
                     profileDirectoryPath: profile.directoryPath
                 ))
             } catch {
-                // One broken profile must not sink the others.
-                logger.log(.error, "Failed to decrypt/parse token cache for profile '\(profile.name)': \(error)")
+                // A wrong key still passes the PKCS7 check about 1 time in 256 and
+                // yields binary garbage; readable text means the key is good and
+                // the format changed, which must not drop the key or every poll
+                // would re-read the Keychain.
+                if String(data: plaintext, encoding: .utf8) == nil {
+                    decryptionFailureCount += 1
+                }
+                logger.log(.error, "Failed to parse token cache for profile '\(profile.name)': \(error)")
             }
+        }
+
+        // Every token cache failing to decrypt points at the key itself (Claude
+        // Desktop reinstalled or rotated it), not at one corrupted profile; only
+        // then is a fresh, possibly prompting, Keychain read worth it.
+        if credentials.isEmpty && decryptionFailureCount > 0 {
+            cachedKeyPassword = nil
+            publish(.rejected(at: clock()))
+            logger.log(.warning, "All \(decryptionFailureCount) token cache(s) failed to decrypt — dropping cached Safe Storage key; next poll re-reads it")
         }
 
         guard !credentials.isEmpty else {

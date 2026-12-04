@@ -60,6 +60,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `applicationDidFinishLaunching` so it remains nil for headless tests
     /// of `SettingsView`.
     static var sharedCodexStatusRegistry: StatusComponentRegistry?
+    /// Claude Desktop Keychain read status, shown in the Coding Assistants tab.
+    static let sharedClaudeDesktopKeyStatus = ClaudeDesktopKeyStatusModel()
+    /// Clears the cached Safe Storage key / pause; `true` also forces a poll so
+    /// the Keychain dialog shows up right after the user's click.
+    static var sharedResetClaudeDesktopKey: ((Bool) -> Void)?
 
     /// Closure exposed to Settings so the user can launch installation of the
     /// current pending update without going through the popover banner.
@@ -157,14 +162,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // @MainActor Observation hop on every poll.
         let claudeDesktopEnabledKey = AppPreferenceKeys.claudeDesktopEnabled.rawValue
         let claudeDesktopPathsKey = AppPreferenceKeys.claudeDesktopProfilePaths.rawValue
-        let claudeDesktopConnector = ClaudeDesktopConnector(
-            credentialLocator: ClaudeDesktopCredentialLocator(
-                profileStore: ClaudeDesktopProfileStore(
-                    customProfilePaths: {
-                        UserDefaults.standard.stringArray(forKey: claudeDesktopPathsKey) ?? []
-                    }
-                )
+        let claudeDesktopLocator = ClaudeDesktopCredentialLocator(
+            profileStore: ClaudeDesktopProfileStore(
+                customProfilePaths: {
+                    UserDefaults.standard.stringArray(forKey: claudeDesktopPathsKey) ?? []
+                }
             ),
+            onStatusChange: Self.sharedClaudeDesktopKeyStatus.publisher
+        )
+        let claudeDesktopConnector = ClaudeDesktopConnector(
+            credentialLocator: claudeDesktopLocator,
             isEnabled: { UserDefaults.standard.bool(forKey: claudeDesktopEnabledKey) }
         )
         let codexConnector = CodexConnector()
@@ -219,6 +226,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fileManager: fileManager,
             recorder: snapshotRecorder
         )
+        Self.sharedResetClaudeDesktopKey = { [weak poller] repoll in
+            Task {
+                await claudeDesktopLocator.resetKeyState()
+                if repoll { await poller?.pollOnce(force: true) }
+            }
+        }
         self.poller = poller
         self.snapshotScheduler = snapshotScheduler
         self.refreshState = refreshState

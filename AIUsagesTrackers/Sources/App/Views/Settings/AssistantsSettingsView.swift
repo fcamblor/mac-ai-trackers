@@ -101,13 +101,26 @@ private struct ClaudeDesktopSection: View {
     var body: some View {
         Toggle(isOn: Binding(
             get: { prefs.claudeDesktopEnabled },
-            set: { prefs.claudeDesktopEnabled = $0 }
+            set: { enabled in
+                prefs.claudeDesktopEnabled = enabled
+                // Toggling is the user's way to start over after a missed
+                // dialog; enabling also polls right away so the dialog appears
+                // while they are looking at this screen.
+                AppDelegate.sharedResetClaudeDesktopKey?(enabled)
+            }
         )) {
             Text("Show usage from Claude Desktop profiles")
         }
         Text("Reads per-profile usage from the local Claude Desktop app. The first refresh asks macOS to allow reading the “Claude Safe Storage” keychain item — approve it once. The two standard profiles are detected automatically; add custom folders below if you launch Claude Desktop with a custom --user-data-dir.")
             .font(.caption)
             .foregroundStyle(.secondary)
+
+        if prefs.claudeDesktopEnabled {
+            ClaudeDesktopKeyStatusRow(
+                status: AppDelegate.sharedClaudeDesktopKeyStatus.status,
+                retry: { AppDelegate.sharedResetClaudeDesktopKey?(true) }
+            )
+        }
 
         if prefs.claudeDesktopProfilePaths.isEmpty {
             Text("No custom profile folders.")
@@ -157,6 +170,89 @@ private struct ClaudeDesktopSection: View {
         let path = url.path
         if !prefs.claudeDesktopProfilePaths.contains(path) {
             prefs.claudeDesktopProfilePaths.append(path)
+        }
+    }
+}
+
+/// Tells the user where the `Claude Safe Storage` read stands, so a missed or
+/// denied Keychain dialog explains missing Claude Desktop usage and offers a
+/// way out, instead of failing silently into the logs (issue #69).
+struct ClaudeDesktopKeyStatusRow: View {
+    let status: SafeStorageKeyStatus
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            icon
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer()
+            if showsRetry {
+                Button("Try again", action: retry)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var icon: some View {
+        switch status {
+        case .notRead:
+            Image(systemName: "key").foregroundStyle(.secondary)
+        case .waitingForApproval:
+            ProgressView().controlSize(.small)
+        case .ready:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .paused, .rejected:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        case .failed:
+            Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+        }
+    }
+
+    private var showsRetry: Bool {
+        switch status {
+        case .paused, .failed: true
+        default: false
+        }
+    }
+
+    private var title: String {
+        switch status {
+        case .notRead: "Keychain key not read yet"
+        case .waitingForApproval: "Waiting for the macOS Keychain dialog"
+        case .ready: "Keychain key loaded"
+        case let .paused(error, _):
+            if case .keychainTimeout = error { "Keychain dialog not answered" } else { "Keychain access denied" }
+        case .failed: "Couldn't read the Keychain key"
+        case .rejected: "Keychain key no longer matches"
+        }
+    }
+
+    private var detail: String? {
+        switch status {
+        case .notRead:
+            return "It's read on the next refresh. macOS may ask for your password."
+        case .waitingForApproval:
+            return "Enter your login password and click Always Allow so you aren't asked again."
+        case let .ready(since):
+            return "Read at \(since.formatted(date: .omitted, time: .shortened)), kept in memory until the app quits."
+        case let .paused(error, at):
+            let time = at.formatted(date: .omitted, time: .shortened)
+            if case let .keychainTimeout(_, seconds) = error {
+                return "No answer within \(seconds) s (at \(time)). Automatic reads are paused so you aren't prompted on every refresh."
+            }
+            return "Denied at \(time). Automatic reads are paused. Try again and click Always Allow."
+        case let .failed(error, _):
+            return "\(error). Retried on the next refresh."
+        case .rejected:
+            return "None of the profiles could be decrypted, probably because Claude Desktop was reinstalled. The key is read again on the next refresh."
         }
     }
 }
