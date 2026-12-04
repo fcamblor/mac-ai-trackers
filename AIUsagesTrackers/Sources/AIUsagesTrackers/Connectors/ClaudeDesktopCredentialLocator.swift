@@ -190,6 +190,7 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator, SafeStorageKeyRe
         // then is a fresh, possibly prompting, Keychain read worth it.
         if credentials.isEmpty && decryptionFailureCount > 0 {
             cachedKeyPassword = nil
+            publish(.rejected(at: clock()))
             logger.log(.warning, "All \(decryptionFailureCount) token cache(s) failed to decrypt — dropping cached Safe Storage key; next poll re-reads it")
         }
 
