@@ -16,6 +16,7 @@ Install with Homebrew:
 
 ```sh
 brew tap fcamblor/tap
+brew trust --cask fcamblor/tap/ai-usages-tracker
 brew install --cask ai-usages-tracker
 ```
 
