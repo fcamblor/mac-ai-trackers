@@ -86,6 +86,19 @@ struct SecuritySafeStorageKeyReaderTests {
         #expect(timeout >= Self.minimumHumanAnswerSeconds)
     }
 
+    @Test("the configured timeout is the one handed to security")
+    func configuredTimeoutIsUsed() async throws {
+        let captured = CapturedTimeout()
+        let runner = CapturingProcessRunner(
+            result: ProcessExecutionResult(stdout: Data("secret\n".utf8), terminationStatus: 0, timedOut: false),
+            captured: captured
+        )
+        let customTimeout = 7
+        _ = try await SecuritySafeStorageKeyReader(processRunner: runner, timeoutSeconds: customTimeout)
+            .readKey(service: "Claude Safe Storage")
+        #expect(await captured.value == customTimeout)
+    }
+
     @Test("a timed-out read surfaces keychainTimeout")
     func timedOutReadThrows() async {
         let runner = CapturingProcessRunner(
