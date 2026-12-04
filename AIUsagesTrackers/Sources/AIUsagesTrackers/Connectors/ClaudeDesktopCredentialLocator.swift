@@ -158,6 +158,15 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator, SafeStorageKeyRe
                 logger.log(.info, "Profile '\(profile.name)' has no token cache — skipping")
                 continue
             }
+            // One broken profile must not sink the others.
+            let plaintext: Data
+            do {
+                plaintext = try decryptor.decrypt(base64Value: encrypted, keyPassword: keyPassword)
+            } catch {
+                decryptionFailureCount += 1
+                logger.log(.error, "Failed to decrypt token cache for profile '\(profile.name)': \(error)")
+                continue
+            }
             do {
                 credentials.append(contentsOf: try Self.parseCredentials(
                     plaintext: plaintext,
