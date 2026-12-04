@@ -50,7 +50,12 @@ public enum SafeStorageError: Error, CustomStringConvertible, Equatable {
 /// prints the secret, which is why this type exists behind the user-gated path
 /// only.
 public struct SecuritySafeStorageKeyReader: SafeStorageKeyReading {
-    public static let defaultTimeoutSeconds = 10
+    /// Long enough for a person to type the login password in the Keychain
+    /// dialog. Killing `security` while that dialog is open orphans it: a later
+    /// "Always Allow" click no longer updates the item's ACL, so the prompt
+    /// returns on every poll (issue #69). Once approved, the read returns in
+    /// milliseconds, so this ceiling only matters for the first interactive read.
+    public static let defaultTimeoutSeconds = 60
 
     private let processRunner: ProcessRunning
     private let timeoutSeconds: Int

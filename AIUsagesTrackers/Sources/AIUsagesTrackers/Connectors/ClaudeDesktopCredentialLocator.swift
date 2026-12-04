@@ -80,22 +80,41 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator {
         self.logger = logger
     }
 
+    /// Kept for the app's lifetime: each Keychain read of this item may raise an
+    /// authorisation dialog, so reading it once per poll would re-prompt users
+    /// who answered "Allow" rather than "Always Allow".
+    private var cachedKeyPassword: Data?
+    /// Shared by concurrent `locate()` calls (poll + manual refresh) so actor
+    /// reentrancy during the slow interactive read cannot stack two dialogs.
+    private var inFlightKeyRead: Task<Data, Error>?
+
+    private func safeStorageKey() async throws -> Data {
+        if let cachedKeyPassword { return cachedKeyPassword }
+        if let inFlightKeyRead { return try await inFlightKeyRead.value }
+        let reader = keyReader
+        let read = Task { try await reader.readKey(service: Self.safeStorageService) }
+        inFlightKeyRead = read
+        defer { inFlightKeyRead = nil }
+        let key = try await read.value
+        cachedKeyPassword = key
+        return key
+    }
+
     public func locate() async throws -> [ClaudeDesktopCredential] {
         let profiles = profileStore.discoverProfiles()
         guard !profiles.isEmpty else {
             throw ClaudeDesktopAuthError.noProfiles
         }
 
-        // Read the Safe Storage key once and reuse it for every profile — the
-        // decryption key is shared across all profiles of the same app install.
         let keyPassword: Data
         do {
-            keyPassword = try await keyReader.readKey(service: Self.safeStorageService)
+            keyPassword = try await safeStorageKey()
         } catch let error as SafeStorageError {
             throw ClaudeDesktopAuthError.safeStorage(error)
         }
 
         var credentials: [ClaudeDesktopCredential] = []
+        var decryptionFailureCount = 0
         for profile in profiles {
             guard let encrypted = profile.encryptedTokenCache else {
                 logger.log(.info, "Profile '\(profile.name)' has no token cache — skipping")
@@ -110,8 +129,17 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator {
                 ))
             } catch {
                 // One broken profile must not sink the others.
+                decryptionFailureCount += 1
                 logger.log(.error, "Failed to decrypt/parse token cache for profile '\(profile.name)': \(error)")
             }
+        }
+
+        // Every token cache failing points at the key itself (Claude Desktop
+        // reinstalled or rotated it), not at one corrupted profile — only then is
+        // a fresh, possibly prompting, Keychain read worth it.
+        if credentials.isEmpty && decryptionFailureCount > 0 {
+            cachedKeyPassword = nil
+            logger.log(.warning, "All \(decryptionFailureCount) token cache(s) failed to decrypt — dropping cached Safe Storage key; next poll re-reads it")
         }
 
         guard !credentials.isEmpty else {

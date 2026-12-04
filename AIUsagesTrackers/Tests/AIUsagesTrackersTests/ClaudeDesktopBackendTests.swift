@@ -21,6 +21,87 @@ private struct StubKeyReader: SafeStorageKeyReading {
     }
 }
 
+/// Counts Keychain reads so tests can prove the key is not re-read per poll.
+/// `releaseAfterFirstCall == false` holds the read open, simulating a user who
+/// has not answered the authorisation dialog yet.
+private actor CountingKeyReader: SafeStorageKeyReading {
+    private(set) var callCount = 0
+    private var keys: [Data]
+    private var gate: CheckedContinuation<Void, Never>?
+    private let holdReads: Bool
+
+    init(keys: [Data], holdReads: Bool = false) {
+        self.keys = keys
+        self.holdReads = holdReads
+    }
+
+    func readKey(service: String) async throws -> Data {
+        callCount += 1
+        let key = keys.count > 1 ? keys.removeFirst() : keys[0]
+        if holdReads {
+            await withCheckedContinuation { gate = $0 }
+        }
+        return key
+    }
+
+    var isWaitingOnDialog: Bool { gate != nil }
+
+    func answerDialog() {
+        gate?.resume()
+        gate = nil
+    }
+}
+
+private struct CapturingProcessRunner: ProcessRunning {
+    let result: ProcessExecutionResult
+    let captured: CapturedTimeout
+
+    func run(executablePath: String, arguments: [String], timeoutSeconds: Int) async throws -> ProcessExecutionResult {
+        await captured.record(timeoutSeconds)
+        return result
+    }
+}
+
+private actor CapturedTimeout {
+    private(set) var value: Int?
+    func record(_ seconds: Int) { value = seconds }
+}
+
+@Suite("SecuritySafeStorageKeyReader")
+struct SecuritySafeStorageKeyReaderTests {
+    /// Below this, a person cannot type their login password before
+    /// `security` is killed and the dialog is orphaned (issue #69).
+    private static let minimumHumanAnswerSeconds = 30
+
+    @Test("default timeout leaves time to answer the Keychain dialog")
+    func defaultTimeoutIsInteractive() async throws {
+        let captured = CapturedTimeout()
+        let runner = CapturingProcessRunner(
+            result: ProcessExecutionResult(stdout: Data("secret\n".utf8), terminationStatus: 0, timedOut: false),
+            captured: captured
+        )
+        let key = try await SecuritySafeStorageKeyReader(processRunner: runner).readKey(service: "Claude Safe Storage")
+        #expect(key == Data("secret".utf8))
+        let timeout = try #require(await captured.value)
+        #expect(timeout >= Self.minimumHumanAnswerSeconds)
+    }
+
+    @Test("a timed-out read surfaces keychainTimeout")
+    func timedOutReadThrows() async {
+        let runner = CapturingProcessRunner(
+            result: ProcessExecutionResult(stdout: Data(), terminationStatus: 15, timedOut: true),
+            captured: CapturedTimeout()
+        )
+        let reader = SecuritySafeStorageKeyReader(processRunner: runner)
+        await #expect(throws: SafeStorageError.keychainTimeout(
+            service: "Claude Safe Storage",
+            timeoutSeconds: SecuritySafeStorageKeyReader.defaultTimeoutSeconds
+        )) {
+            _ = try await reader.readKey(service: "Claude Safe Storage")
+        }
+    }
+}
+
 @Suite("AppleSafeStorageDecryptor")
 struct AppleSafeStorageDecryptorTests {
     @Test("decrypts a known v10 vector")
@@ -127,6 +208,48 @@ struct ClaudeDesktopCredentialLocatorTests {
         await #expect(throws: ClaudeDesktopAuthError.noProfiles) {
             _ = try await locator.locate()
         }
+    }
+
+    private func makeLocator(keyReader: SafeStorageKeyReading) throws -> ClaudeDesktopCredentialLocator {
+        let home = NSTemporaryDirectory() + "cds-home-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        let profileDir = try makeProfileDir(config: #"{"oauth:tokenCacheV2":"\#(Vector.base64)"}"#)
+        let store = ClaudeDesktopProfileStore(homeDirectoryPath: home, customProfilePaths: { [profileDir] })
+        return ClaudeDesktopCredentialLocator(profileStore: store, keyReader: keyReader)
+    }
+
+    @Test("successive polls read the Keychain key only once")
+    func keyIsReadOncePerLaunch() async throws {
+        let reader = CountingKeyReader(keys: [Vector.password])
+        let locator = try makeLocator(keyReader: reader)
+        _ = try await locator.locate()
+        _ = try await locator.locate()
+        #expect(await reader.callCount == 1)
+    }
+
+    @Test("a stale cached key is dropped when every profile fails to decrypt")
+    func staleKeyIsReRead() async throws {
+        let reader = CountingKeyReader(keys: [Data("rotated-away".utf8), Vector.password])
+        let locator = try makeLocator(keyReader: reader)
+        await #expect(throws: ClaudeDesktopAuthError.noUsableCredential) {
+            _ = try await locator.locate()
+        }
+        let credentials = try await locator.locate()
+        #expect(credentials.count == 1)
+        #expect(await reader.callCount == 2)
+    }
+
+    @Test("concurrent locate calls share one pending Keychain read")
+    func concurrentLocatesShareOneRead() async throws {
+        let reader = CountingKeyReader(keys: [Vector.password], holdReads: true)
+        let locator = try makeLocator(keyReader: reader)
+        async let first = locator.locate()
+        async let second = locator.locate()
+        try await eventually { await reader.isWaitingOnDialog }
+        await reader.answerDialog()
+        let results = try await [first, second]
+        #expect(results.allSatisfy { $0.count == 1 })
+        #expect(await reader.callCount == 1)
     }
 
     @Test("parseCredentials keeps only inference entries and disambiguates multiple orgs")
