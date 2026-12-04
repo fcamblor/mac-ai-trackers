@@ -121,22 +121,26 @@ public actor ClaudeDesktopCredentialLocator: CredentialLocator {
                 continue
             }
             do {
-                let plaintext = try decryptor.decrypt(base64Value: encrypted, keyPassword: keyPassword)
                 credentials.append(contentsOf: try Self.parseCredentials(
                     plaintext: plaintext,
                     profileName: profile.name,
                     profileDirectoryPath: profile.directoryPath
                 ))
             } catch {
-                // One broken profile must not sink the others.
-                decryptionFailureCount += 1
-                logger.log(.error, "Failed to decrypt/parse token cache for profile '\(profile.name)': \(error)")
+                // A wrong key still passes the PKCS7 check about 1 time in 256 and
+                // yields binary garbage; readable text means the key is good and
+                // the format changed, which must not drop the key or every poll
+                // would re-read the Keychain.
+                if String(data: plaintext, encoding: .utf8) == nil {
+                    decryptionFailureCount += 1
+                }
+                logger.log(.error, "Failed to parse token cache for profile '\(profile.name)': \(error)")
             }
         }
 
-        // Every token cache failing points at the key itself (Claude Desktop
-        // reinstalled or rotated it), not at one corrupted profile — only then is
-        // a fresh, possibly prompting, Keychain read worth it.
+        // Every token cache failing to decrypt points at the key itself (Claude
+        // Desktop reinstalled or rotated it), not at one corrupted profile; only
+        // then is a fresh, possibly prompting, Keychain read worth it.
         if credentials.isEmpty && decryptionFailureCount > 0 {
             cachedKeyPassword = nil
             logger.log(.warning, "All \(decryptionFailureCount) token cache(s) failed to decrypt — dropping cached Safe Storage key; next poll re-reads it")
