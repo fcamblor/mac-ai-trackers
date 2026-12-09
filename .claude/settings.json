@@ -3,8 +3,6 @@
     "allow": [
       "Bash(swift run *)",
       "Bash(swift test *)",
-      "Bash(entire *)",
-      "WebFetch(domain:docs.entire.io)",
       "Bash(brew info *)",
       "Bash(chmod +x *)",
       "Bash(swift package *)",
@@ -17,72 +15,13 @@
       "mcp__plugin_serena_serena__find_symbol",
       "mcp__plugin_serena_serena__search_for_pattern"
     ],
-    "deny": [
-      "Read(./.entire/metadata/**)"
-    ]
+    "deny": []
   },
   "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Task",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code post-task"
-          }
-        ]
-      },
-      {
-        "matcher": "TodoWrite",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code post-todo"
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Task",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code pre-task"
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code session-end"
-          }
-        ]
-      }
-    ],
-    "SessionStart": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code session-start"
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "matcher": "",
         "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code stop"
-          },
           {
             "type": "command",
             "command": "npx -y -p @fcamblor/gitdiff-watcher@0.2.0 gitdiff-watcher --on '**/CLAUDE.md' --files-separator ',' --exec '.claude/scripts/check-claude-md-lines.sh {{ON_CHANGES_RUN_CHANGED_FILES}}'",
@@ -106,17 +45,6 @@
             "command": "npx -y -p @fcamblor/gitdiff-watcher@0.2.0 gitdiff-watcher --on 'AIUsagesTrackers/Package.swift' --exec 'cd AIUsagesTrackers && swift package describe > /dev/null'",
             "timeout": 30,
             "statusMessage": "Validating Package.swift..."
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "entire hooks claude-code user-prompt-submit"
           }
         ]
       }
