@@ -195,6 +195,24 @@ public struct TimeWindowVisualState: Sendable, Equatable {
     }
 }
 
+/// Name of a known, still-open time window that is fully consumed, if any.
+/// When such a window exists, an *unknown* sibling window (e.g. Claude's 5h
+/// session after the weekly cap is hit) will not open on the next request:
+/// traffic is billed as extra usage instead, so the "window opens with your
+/// next request" hint would be wrong.
+public func saturatedTimeWindowName(in metrics: [UsageMetric], now: Date) -> String? {
+    let full = UsagePercent(rawValue: 100)
+    for metric in metrics {
+        guard case let .timeWindow(name, resetAt, windowDuration, usagePercent) = metric,
+              usagePercent >= full else { continue }
+        let state = TimeWindowVisualState(
+            resetAt: resetAt, windowDuration: windowDuration, usagePercent: usagePercent, now: now
+        )
+        if !state.isUnknown { return name }
+    }
+    return nil
+}
+
 // MARK: - Account grouping
 
 /// A set of `VendorUsageEntry` that share one account identity across vendors,

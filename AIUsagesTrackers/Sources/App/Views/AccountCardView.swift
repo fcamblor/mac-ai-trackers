@@ -243,7 +243,8 @@ struct EntryBodyView: View {
                 name: name,
                 resetAt: resetAt,
                 windowDuration: windowDuration,
-                usagePercent: usagePercent
+                usagePercent: usagePercent,
+                siblingMetrics: entry.metrics
             )
         case let .payAsYouGo(name, currentAmount, currency):
             PayAsYouGoMetricRow(

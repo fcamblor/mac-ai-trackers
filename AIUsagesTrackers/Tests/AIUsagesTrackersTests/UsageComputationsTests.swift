@@ -86,6 +86,36 @@ struct FormatRemainingTimeTests {
 
 // MARK: - theoreticalFraction
 
+@Suite("saturatedTimeWindowName")
+struct SaturatedTimeWindowNameTests {
+    private let now = date("2026-04-17T14:00:00Z")
+    private let session = UsageMetric.timeWindow(
+        name: "5h", resetAt: nil, windowDuration: DurationMinutes(rawValue: 300), usagePercent: UsagePercent(rawValue: 0)
+    )
+
+    private func weekly(_ percent: Int, resetAt: String = "2026-04-18T00:00:00Z") -> UsageMetric {
+        .timeWindow(
+            name: "Weekly", resetAt: ISODate(rawValue: resetAt),
+            windowDuration: DurationMinutes(rawValue: 10080), usagePercent: UsagePercent(rawValue: percent)
+        )
+    }
+
+    @Test("returns the capped window name")
+    func capped() {
+        #expect(saturatedTimeWindowName(in: [session, weekly(100)], now: now) == "Weekly")
+    }
+
+    @Test("returns nil when no window is capped")
+    func notCapped() {
+        #expect(saturatedTimeWindowName(in: [session, weekly(99)], now: now) == nil)
+    }
+
+    @Test("ignores a capped window that already reset")
+    func elapsed() {
+        #expect(saturatedTimeWindowName(in: [weekly(100, resetAt: "2026-04-17T13:00:00Z")], now: now) == nil)
+    }
+}
+
 @Suite("theoreticalFraction")
 struct TheoreticalFractionTests {
 
